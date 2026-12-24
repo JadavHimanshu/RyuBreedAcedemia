@@ -297,11 +297,14 @@ class _FeesScreenState extends ConsumerState<FeesScreen> {
                 }).toList();
 
                 return filtered.isEmpty
-                    ? Center(
-                        child: EmptyView(
-                          icon: Icons.check_circle_outline,
-                          title: 'No Matching Students',
-                          subtitle: 'All students in this filter have cleared their fee balances.',
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.only(bottom: 84),
+                          child: EmptyView(
+                            icon: Icons.check_circle_outline,
+                            title: 'No Matching Students',
+                            subtitle: 'All students in this filter have cleared their fee balances.',
+                          ),
                         ),
                       )
                     : ListView.separated(

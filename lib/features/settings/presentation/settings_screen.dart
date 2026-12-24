@@ -609,7 +609,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         : (user?.email ?? 'academia@ryubreed.com');
 
     final listContent = ListView(
-      padding: EdgeInsets.fromLTRB(16, 16, 16, 36 + bottomPadding),
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 112 + bottomPadding),
       children: [
         // 1. Institute Information Container (navigates to Profile Page)
         Card(

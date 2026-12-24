@@ -333,6 +333,20 @@ class _RyuBreedAcademiaAppState extends ConsumerState<RyuBreedAcademiaApp> {
           );
         }
         if (user != null) {
+          try {
+            await user.reload().timeout(const Duration(seconds: 4));
+          } on FirebaseAuthException catch (e) {
+            if (e.code == 'user-not-found' ||
+                e.code == 'user-disabled' ||
+                e.code == 'user-token-expired' ||
+                e.code == 'invalid-user-token') {
+              await FirebaseService.instance.signOut().catchError((_) {});
+              appState.logout();
+              return;
+            }
+          } catch (_) {
+            // Network timeout / offline: keep cached session available offline
+          }
           final current = FirebaseAuth.instance.currentUser;
           if (current == null) {
             appState.logout();

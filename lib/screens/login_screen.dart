@@ -199,16 +199,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> with SingleTickerProv
         }
       }
 
-      // Log in immediately with real institute identity and license
-      widget.state.loginInstitute(
-        id: uid,
-        name: instituteName,
-        email: email,
-        plan: plan,
-        licenseKey: licenseKey,
-      );
-
-      // Best-effort: sync twoFactorEnabled from Firestore after login (persists across uninstall/reinstall)
+      // Best-effort: sync twoFactorEnabled from Firestore before notifying GoRouter
       if (!isMock) {
         await widget.state.syncTwoFactorFromCloud(uid);
       }
@@ -249,15 +240,18 @@ class _LoginScreenState extends ConsumerState<LoginScreen> with SingleTickerProv
         invalidateAllAcademicProviders(ref);
       }
 
+      // Log in after pre-navigation sync so GoRouter redirects once cleanly
+      widget.state.loginInstitute(
+        id: uid,
+        name: instituteName,
+        email: email,
+        plan: plan,
+        licenseKey: licenseKey,
+      );
+
       if (mounted) {
-        final displayName = instituteName.isNotEmpty ? instituteName : 'Institute';
         if (needsVerification) {
           context.go(AppRoutes.verifyEmail);
-          await AppDialogs.showWarning(
-            context,
-            'Signed in as $displayName. Please verify your email to continue.',
-            title: 'Verify Email',
-          );
         } else {
           context.go(AppRoutes.dashboard);
         }
@@ -361,15 +355,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> with SingleTickerProv
 
       
 
-      if (mounted) {
-        await AppDialogs.showSuccess(
-          context,
-          'Welcome, $name! A verification link has been sent to $email.',
-          title: 'Account Created',
-        );
-      }
-
-      // Log the institute identity in, but redirect to compulsory email verification
+      // Log the institute identity in, then redirect cleanly to compulsory email verification
       widget.state.loginInstitute(
         id: uid,
         name: name,

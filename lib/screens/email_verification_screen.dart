@@ -130,23 +130,23 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
       );
       if (!mounted) return;
       if (res['success'] == true) {
-        // Verify Firebase emailVerified reload before continuing verified-email flow
-        if (isFirebaseEmailVerified) {
-          try {
-            await FirebaseAuth.instance.currentUser?.getIdToken(true);
-            await FirebaseAuth.instance.currentUser?.reload();
-            // Re-check emailVerified after reload
-            final reloadedUser = FirebaseAuth.instance.currentUser;
-            if (reloadedUser != null && !reloadedUser.emailVerified) {
-              if (mounted) {
-                setState(() {
-                  _statusMessage = 'Email not verified. Please verify your email first.';
-                });
-              }
-              return;
+        // Reload Firebase Auth user so emailVerified=true (set by Worker OTP or link)
+        // is reflected before GoRouter guard checks it.
+        try {
+          await FirebaseAuth.instance.currentUser?.reload();
+          await FirebaseAuth.instance.currentUser?.getIdToken(true);
+          final reloadedUser = FirebaseAuth.instance.currentUser;
+          if (isFirebaseEmailVerified &&
+              reloadedUser != null &&
+              !reloadedUser.emailVerified) {
+            if (mounted) {
+              setState(() {
+                _statusMessage = 'Email not verified. Please verify your email first.';
+              });
             }
-          } catch (_) {}
-        }
+            return;
+          }
+        } catch (_) {}
         if (!mounted) return;
         // Mark 2FA as verified and notify listeners
         widget.state.markTwoFactorVerified();

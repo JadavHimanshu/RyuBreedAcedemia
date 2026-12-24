@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../state/app_state.dart';
 import '../core/security/app_logger.dart';
@@ -18,7 +19,8 @@ class FirebaseService {
   StreamSubscription<String>? _fcmTokenRefreshSubscription;
   StreamSubscription<RemoteMessage>? _foregroundMessageSubscription;
   StreamSubscription<RemoteMessage>? _messageOpenedSubscription;
-  StreamSubscription<String>? get fcmTokenRefreshSubscription => _fcmTokenRefreshSubscription;
+  StreamSubscription<String>? get fcmTokenRefreshSubscription =>
+      _fcmTokenRefreshSubscription;
 
   User? get currentUser => _auth.currentUser;
   String? get currentInstituteId => _auth.currentUser?.uid;
@@ -46,18 +48,12 @@ class FirebaseService {
       await cred.user?.updateDisplayName(instituteName.trim());
     } catch (_) {}
 
-    // Attempt root institute profile document write if cloud database is configured
-    try {
-      await _firestore.collection('institutes').doc(uid).set({
-        'id': uid,
-        'name': instituteName.trim(),
-        'email': email.trim(),
-        'phone': phone?.trim() ?? '',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-    } catch (e) {
-      AppLogger.info('Firestore profile document write skipped: $e');
-    }
+    // Ensure root institute profile document exists in Firestore
+    await ensureInstituteProfileDocument(
+      cred.user!,
+      instituteName: instituteName.trim(),
+      phone: phone?.trim() ?? '',
+    );
 
     try {
       await initFcmToken(uid);
@@ -78,12 +74,44 @@ class FirebaseService {
 
     try {
       if (cred.user != null) {
+        await ensureInstituteProfileDocument(cred.user!);
         await initFcmToken(cred.user!.uid);
       }
     } catch (_) {}
 
     return cred;
   }
+
+  /// Ensure root institutes/{uid} profile document exists in Firestore
+  Future<void> ensureInstituteProfileDocument(
+    User user, {
+    String? instituteName,
+    String? phone,
+  }) async {
+    try {
+      final docRef = _firestore.collection('institutes').doc(user.uid);
+      final snap = await docRef.get();
+      if (snap.exists) return;
+
+      final resolvedName = (instituteName != null && instituteName.trim().isNotEmpty)
+          ? instituteName.trim()
+          : ((user.displayName != null && user.displayName!.trim().isNotEmpty)
+              ? user.displayName!.trim()
+              : (user.email?.split('@').first ?? 'RyuBreed Institute'));
+
+      await docRef.set({
+        'id': user.uid,
+        'name': resolvedName,
+        'email': (user.email ?? '').trim(),
+        'phone': (phone ?? '').trim(),
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      AppLogger.info('Firestore profile document ensure skipped: $e');
+    }
+  }
+
+  static const String allInstitutesFcmTopic = 'all_institutes';
 
   /// Initialize FCM push notifications and attach token refresh listener (HI-SEC-011)
   Future<void> initFcmToken(String instituteId) async {
@@ -92,23 +120,19 @@ class FirebaseService {
       final messaging = FirebaseMessaging.instance;
       // Request permission and create native notification channels first so OS dialog choices
       // on Android 13+ are reflected when checking notification settings.
-      await messaging.requestPermission(
-        alert: true,
-        badge: true,
-        sound: true,
-      );
+      await messaging.requestPermission(alert: true, badge: true, sound: true);
 
       // Create the native notification channel and request OS permission.
       await AppNotificationService.instance.initialize();
-
-      final settings = await messaging.getNotificationSettings();
 
       // Attach token refresh listener to automatically update rotated FCM registration tokens
       await _fcmTokenRefreshSubscription?.cancel();
       // ignore: deprecated_member_use
       _fcmTokenRefreshSubscription = messaging.onTokenRefresh.listen(
         (newToken) async {
-          AppLogger.info('FCM registration token refreshed for institute $instituteId');
+          AppLogger.info(
+            'FCM registration token refreshed for institute $instituteId',
+          );
           await updateFcmToken(instituteId, newToken);
         },
         onError: (err) {
@@ -145,7 +169,9 @@ class FirebaseService {
       await _messageOpenedSubscription?.cancel();
       _messageOpenedSubscription = FirebaseMessaging.onMessageOpenedApp.listen(
         (RemoteMessage message) async {
-          AppLogger.info('Notification tapped in system tray: ${message.notification?.title}');
+          AppLogger.info(
+            'Notification tapped in system tray: ${message.notification?.title}',
+          );
           await AppNotificationService.instance.persistRemoteMessage(
             message,
             instituteId: instituteId,
@@ -162,16 +188,45 @@ class FirebaseService {
         },
       );
 
-      if (settings.authorizationStatus != AuthorizationStatus.denied) {
-        // Retrieve current FCM token immediately and persist to Firestore
-        try {
-          // ignore: deprecated_member_use
-          final currentToken = await messaging.getToken();
-          if (currentToken != null && currentToken.isNotEmpty) {
-            await updateFcmToken(instituteId, currentToken);
+      // Handle notification tap when app was launched from terminated state
+      try {
+        final initialMessage = await messaging.getInitialMessage();
+        if (initialMessage != null) {
+          await AppNotificationService.instance.persistRemoteMessage(
+            initialMessage,
+            instituteId: instituteId,
+          );
+          if (initialMessage.data['type'] == 'subscription_alert') {
+            await SubscriptionService.instance.fetchAndVerifyLicense(
+              instituteId,
+              forceRefresh: true,
+            );
           }
+        }
+      } catch (e) {
+        AppLogger.warning('FCM getInitialMessage notice', e);
+      }
+
+      // Retrieve current FCM token immediately and persist to Firestore
+      // (even if OS notification permission was initially denied, so re-enabling
+      // in OS settings works without waiting for a new login/restart).
+      try {
+        // ignore: deprecated_member_use
+        final currentToken = await messaging.getToken();
+        if (currentToken != null && currentToken.isNotEmpty) {
+          await updateFcmToken(instituteId, currentToken);
+        }
+      } catch (e) {
+        AppLogger.warning('FCM getToken failed', e);
+      }
+
+      // Subscribe logged-in institute owner to all-institutes broadcast topic
+      // (never called for student/parent portal logins).
+      if (!kIsWeb) {
+        try {
+          await messaging.subscribeToTopic(allInstitutesFcmTopic);
         } catch (e) {
-          AppLogger.warning('FCM getToken failed', e);
+          AppLogger.info('FCM topic subscription notice: $e');
         }
       }
     } catch (e) {
@@ -194,10 +249,10 @@ class FirebaseService {
           .collection('settings')
           .doc('fcm')
           .set({
-        'fcmToken': cleanToken,
-        'fcmTokens': FieldValue.arrayUnion([cleanToken]),
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+            'fcmToken': cleanToken,
+            'fcmTokens': FieldValue.arrayUnion([cleanToken]),
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
       synced = true;
     } catch (e) {
       AppLogger.warning('Failed to synchronize settings/fcm token', e);
@@ -233,9 +288,18 @@ class FirebaseService {
     final user = _auth.currentUser;
     final uid = user?.uid;
     // ignore: deprecated_member_use
-    final currentToken = await FirebaseMessaging.instance.getToken().catchError((_) => null);
+    final currentToken = await FirebaseMessaging.instance.getToken().catchError(
+      (_) => null,
+    );
 
     if (uid != null && uid.isNotEmpty) {
+      if (!kIsWeb) {
+        try {
+          await FirebaseMessaging.instance.unsubscribeFromTopic(
+            allInstitutesFcmTopic,
+          );
+        } catch (_) {}
+      }
       try {
         await _firestore
             .collection('institutes')
@@ -243,10 +307,16 @@ class FirebaseService {
             .collection('settings')
             .doc('fcm')
             .set({
+              'fcmToken': FieldValue.delete(),
+              if (currentToken != null && currentToken.trim().isNotEmpty)
+                'fcmTokens': FieldValue.arrayRemove([currentToken.trim()]),
+              'updatedAt': FieldValue.serverTimestamp(),
+            }, SetOptions(merge: true));
+      } catch (_) {}
+      try {
+        await _firestore.collection('institutes').doc(uid).set({
           'fcmToken': FieldValue.delete(),
-          if (currentToken != null && currentToken.trim().isNotEmpty)
-            'fcmTokens': FieldValue.arrayRemove([currentToken.trim()]),
-          'updatedAt': FieldValue.serverTimestamp(),
+          'fcmUpdatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
       } catch (_) {}
       try {
@@ -295,7 +365,10 @@ class FirebaseService {
     if (instituteId.isEmpty) return;
 
     final user = _auth.currentUser;
-    if (user != null && user.uid == instituteId && name != null && name.trim().isNotEmpty) {
+    if (user != null &&
+        user.uid == instituteId &&
+        name != null &&
+        name.trim().isNotEmpty) {
       try {
         await user.updateDisplayName(name.trim());
       } catch (e) {
@@ -305,8 +378,10 @@ class FirebaseService {
 
     final updates = <String, dynamic>{};
     if (name != null && name.trim().isNotEmpty) updates['name'] = name.trim();
-    if (email != null && email.trim().isNotEmpty) updates['email'] = email.trim();
-    if (phone != null && phone.trim().isNotEmpty) updates['phone'] = phone.trim();
+    if (email != null && email.trim().isNotEmpty)
+      updates['email'] = email.trim();
+    if (phone != null && phone.trim().isNotEmpty)
+      updates['phone'] = phone.trim();
     if (updates.isNotEmpty) {
       await _firestore
           .collection('institutes')
@@ -325,7 +400,9 @@ class FirebaseService {
 
   /// @deprecated Client-side license activation is forbidden by Firestore security rules.
   /// Use Cloudflare Worker POST /subscription/verify-payment instead.
-  @Deprecated('Use Cloudflare Worker verifyPayment endpoint. Client writes to license collection are blocked by Firestore rules.')
+  @Deprecated(
+    'Use Cloudflare Worker verifyPayment endpoint. Client writes to license collection are blocked by Firestore rules.',
+  )
   Future<String> activateLicense({
     required String instituteId,
     required String planId,
@@ -334,7 +411,7 @@ class FirebaseService {
     throw UnsupportedError(
       'Client-side license activation is disabled for security. '
       'Use Cloudflare Worker /subscription/verify-payment endpoint which validates '
-      'Razorpay HMAC signature server-side before writing license.'
+      'Razorpay HMAC signature server-side before writing license.',
     );
   }
 
@@ -363,7 +440,8 @@ class FirebaseService {
     required String instituteId,
     required String batchId,
     required String date,
-    required Map<String, String> records, // studentId -> 'Present' | 'Absent' | 'Late'
+    required Map<String, String>
+    records, // studentId -> 'Present' | 'Absent' | 'Late'
   }) async {
     final docId = '${date}_$batchId';
     final presentCount = records.values.where((v) => v == 'Present').length;
@@ -377,15 +455,15 @@ class FirebaseService {
         .collection('attendance')
         .doc(docId)
         .set({
-      'date': date,
-      'batchId': batchId,
-      'totalStudents': records.length,
-      'presentCount': presentCount,
-      'absentCount': absentCount,
-      'lateCount': lateCount,
-      'records': records,
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'date': date,
+          'batchId': batchId,
+          'totalStudents': records.length,
+          'presentCount': presentCount,
+          'absentCount': absentCount,
+          'lateCount': lateCount,
+          'records': records,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Backward-compatible alias that calls single entry write
@@ -424,7 +502,9 @@ class FirebaseService {
     final remoteIds = snapshot.docs.map((d) => d.id).toSet();
 
     // Filter only students that don't exist remotely (new students)
-    final studentsToUpload = localStudents.where((s) => !remoteIds.contains(s.id)).toList();
+    final studentsToUpload = localStudents
+        .where((s) => !remoteIds.contains(s.id))
+        .toList();
 
     if (studentsToUpload.isEmpty) {
       return 0; // Everything is already in sync; 0 extra writes!
@@ -542,10 +622,7 @@ class FirebaseService {
           final newPaid = currentPaid + amount;
           final newDue = max(0.0, currentDue - amount);
 
-          transaction.update(stuRef, {
-            'feePaid': newPaid,
-            'feeDue': newDue,
-          });
+          transaction.update(stuRef, {'feePaid': newPaid, 'feeDue': newDue});
         }
       });
     } catch (e) {
@@ -605,19 +682,19 @@ class FirebaseService {
         .collection('batches')
         .doc(batch.id)
         .set({
-      'id': batch.id,
-      'name': batch.name,
-      'subject': batch.subject,
-      'time': batch.time,
-      'startTime': batch.startTime,
-      'endTime': batch.endTime,
-      'room': batch.room,
-      'capacity': batch.capacity,
-      'enrolled': batch.enrolled,
-      'teacher': batch.teacher,
-      'badgeColor': batch.badgeColor.toARGB32(),
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': batch.id,
+          'name': batch.name,
+          'subject': batch.subject,
+          'time': batch.time,
+          'startTime': batch.startTime,
+          'endTime': batch.endTime,
+          'room': batch.room,
+          'capacity': batch.capacity,
+          'enrolled': batch.enrolled,
+          'teacher': batch.teacher,
+          'badgeColor': batch.badgeColor.toARGB32(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load students for an institute
@@ -703,17 +780,17 @@ class FirebaseService {
         .collection('homeworks')
         .doc(homework.id)
         .set({
-      'id': homework.id,
-      'title': homework.title,
-      'batch': homework.batch,
-      'subject': homework.subject,
-      'deadline': homework.deadline,
-      'submitted': homework.submitted,
-      'total': homework.total,
-      'attachments': homework.attachments,
-      'isCompleted': homework.isCompleted,
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': homework.id,
+          'title': homework.title,
+          'batch': homework.batch,
+          'subject': homework.subject,
+          'deadline': homework.deadline,
+          'submitted': homework.submitted,
+          'total': homework.total,
+          'attachments': homework.attachments,
+          'isCompleted': homework.isCompleted,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load tests for an institute
@@ -759,17 +836,17 @@ class FirebaseService {
         .collection('tests')
         .doc(test.id)
         .set({
-      'id': test.id,
-      'title': test.title,
-      'subject': test.subject,
-      'batch': test.batch,
-      'date': test.date,
-      'totalMarks': test.totalMarks,
-      'avgScore': test.avgScore,
-      'topPerformer': test.topPerformer,
-      'status': test.status,
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': test.id,
+          'title': test.title,
+          'subject': test.subject,
+          'batch': test.batch,
+          'date': test.date,
+          'totalMarks': test.totalMarks,
+          'avgScore': test.avgScore,
+          'topPerformer': test.topPerformer,
+          'status': test.status,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load notices for an institute
@@ -799,7 +876,13 @@ class FirebaseService {
               : null,
           isPublished: d['isPublished'] ?? true,
           readBy: Map<String, DateTime>.from(
-            (d['readBy'] as Map?)?.map((k, v) => MapEntry(k, DateTime.fromMillisecondsSinceEpoch(v as int))) ?? {},
+            (d['readBy'] as Map?)?.map(
+                  (k, v) => MapEntry(
+                    k,
+                    DateTime.fromMillisecondsSinceEpoch(v as int),
+                  ),
+                ) ??
+                {},
           ),
         );
       }).toList();
@@ -820,26 +903,30 @@ class FirebaseService {
         .collection('notices')
         .doc(notice.id)
         .set({
-      'id': notice.id,
-      'title': notice.title,
-      'message': notice.message,
-      'date': notice.date,
-      'target': notice.target,
-      'isUrgent': notice.isUrgent,
-      'type': notice.type,
-      'attachments': notice.attachments,
-      'scheduledAt': notice.scheduledAt?.millisecondsSinceEpoch,
-      'isPublished': notice.isPublished,
-      'readBy': notice.readBy.map((k, v) => MapEntry(k, v.millisecondsSinceEpoch)),
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': notice.id,
+          'title': notice.title,
+          'message': notice.message,
+          'date': notice.date,
+          'target': notice.target,
+          'isUrgent': notice.isUrgent,
+          'type': notice.type,
+          'attachments': notice.attachments,
+          'scheduledAt': notice.scheduledAt?.millisecondsSinceEpoch,
+          'isPublished': notice.isPublished,
+          'readBy': notice.readBy.map(
+            (k, v) => MapEntry(k, v.millisecondsSinceEpoch),
+          ),
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
 
     // Trigger FCM Push Notification
     try {
       AppLogger.info('Triggering FCM Push Notification for Notice');
       // In a production environment, this should be triggered via the Cloudflare Worker.
-      final String topic = notice.target == 'All Students' ? 'all_students_$instituteId' : 'batch_${notice.target.replaceAll(' ', '_')}_$instituteId';
-      
+      final String topic = notice.target == 'All Students'
+          ? 'all_students_$instituteId'
+          : 'batch_${notice.target.replaceAll(' ', '_')}_$instituteId';
+
       // Mock FCM HTTP request
       await Future.delayed(const Duration(milliseconds: 500));
       AppLogger.info('SUCCESS: Push Notification sent to topic $topic');
@@ -859,16 +946,16 @@ class FirebaseService {
         .collection('feeStructures')
         .doc(feeStructure.id)
         .set({
-      'id': feeStructure.id,
-      'batchId': feeStructure.batchId,
-      'batchName': feeStructure.batchName,
-      'amount': feeStructure.amount,
-      'frequency': feeStructure.frequency,
-      'dueDay': feeStructure.dueDay,
-      'description': feeStructure.description,
-      'isActive': feeStructure.isActive,
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': feeStructure.id,
+          'batchId': feeStructure.batchId,
+          'batchName': feeStructure.batchName,
+          'amount': feeStructure.amount,
+          'frequency': feeStructure.frequency,
+          'dueDay': feeStructure.dueDay,
+          'description': feeStructure.description,
+          'isActive': feeStructure.isActive,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load fee structures for an institute
@@ -947,22 +1034,24 @@ class FirebaseService {
         .collection('feePayments')
         .doc(payment.id)
         .set({
-      'id': payment.id,
-      'studentId': payment.studentId,
-      'studentName': payment.studentName,
-      'batch': payment.batch,
-      'amount': payment.amount,
-      'paymentMethod': payment.paymentMethod,
-      'receiptNo': payment.receiptNo,
-      'paymentDate': Timestamp.fromDate(payment.paymentDate),
-      'notes': payment.notes,
-      'receiptUrl': payment.receiptUrl,
-      'createdAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': payment.id,
+          'studentId': payment.studentId,
+          'studentName': payment.studentName,
+          'batch': payment.batch,
+          'amount': payment.amount,
+          'paymentMethod': payment.paymentMethod,
+          'receiptNo': payment.receiptNo,
+          'paymentDate': Timestamp.fromDate(payment.paymentDate),
+          'notes': payment.notes,
+          'receiptUrl': payment.receiptUrl,
+          'createdAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load attendance records for an institute
-  Future<List<AttendanceRecordModel>> fetchAttendanceRecords(String instituteId) async {
+  Future<List<AttendanceRecordModel>> fetchAttendanceRecords(
+    String instituteId,
+  ) async {
     try {
       final snap = await _firestore
           .collection('institutes')
@@ -1005,16 +1094,16 @@ class FirebaseService {
         .collection('attendanceRecords')
         .doc(record.id)
         .set({
-      'id': record.id,
-      'studentId': record.studentId,
-      'studentName': record.studentName,
-      'batch': record.batch,
-      'date': record.date,
-      'status': record.status,
-      'markedBy': record.markedBy,
-      'markedAt': Timestamp.fromDate(record.markedAt),
-      'createdAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': record.id,
+          'studentId': record.studentId,
+          'studentName': record.studentName,
+          'batch': record.batch,
+          'date': record.date,
+          'status': record.status,
+          'markedBy': record.markedBy,
+          'markedAt': Timestamp.fromDate(record.markedAt),
+          'createdAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 
   /// Load holidays for an institute
@@ -1057,13 +1146,13 @@ class FirebaseService {
         .collection('holidays')
         .doc(holiday.id)
         .set({
-      'id': holiday.id,
-      'name': holiday.name,
-      'date': holiday.date,
-      'type': holiday.type,
-      'description': holiday.description,
-      'isRecurring': holiday.isRecurring,
-      'createdAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+          'id': holiday.id,
+          'name': holiday.name,
+          'date': holiday.date,
+          'type': holiday.type,
+          'description': holiday.description,
+          'isRecurring': holiday.isRecurring,
+          'createdAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
   }
 }

@@ -411,18 +411,21 @@ class _StudentsScreenState extends ConsumerState<StudentsScreen> {
                 }).toList();
 
                 if (filtered.isEmpty) {
-                  return EmptyView(
-                    icon: Icons.people_outline,
-                    title: _selectedBatchFilter == 'Inactive'
-                        ? 'No Inactive Students'
-                        : (students.isEmpty
-                              ? 'No Students Enrolled'
-                              : 'No Matching Students'),
-                    subtitle: _selectedBatchFilter == 'Inactive'
-                        ? 'There are no suspended or inactive students.'
-                        : (students.isEmpty
-                              ? 'Enroll your first student into a classroom batch using + Add Student.'
-                              : 'No student found matching "$query".'),
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 84),
+                    child: EmptyView(
+                      icon: Icons.people_outline,
+                      title: _selectedBatchFilter == 'Inactive'
+                          ? 'No Inactive Students'
+                          : (students.isEmpty
+                                ? 'No Students Enrolled'
+                                : 'No Matching Students'),
+                      subtitle: _selectedBatchFilter == 'Inactive'
+                          ? 'There are no suspended or inactive students.'
+                          : (students.isEmpty
+                                ? 'Enroll your first student into a classroom batch using + Add Student.'
+                                : 'No student found matching "$query".'),
+                    ),
                   );
                 }
 
